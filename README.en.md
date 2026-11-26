@@ -1,108 +1,71 @@
 <p align="center">
-  <img src="docs/relay.en.png" alt="Relay · A Claude Code skill for three-model collaboration" width="100%">
+  <img src="docs/relay.en.png" alt="Relay: two independent plans and one approved handoff" width="100%">
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> ·
-  <a href="docs/workflow.en.png">Workflow diagram</a> ·
-  <a href="skills/relay/SKILL.md">Skill source</a> ·
-  <a href="skills/relay/references/commands.md">CLI reference</a> ·
-  <a href="LICENSE">MIT License</a>
+  <a href="https://github.com/KardeniaPoyu/relay/actions/workflows/tests.yml"><img src="https://github.com/KardeniaPoyu/relay/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-88d7b7" alt="MIT license"></a>
 </p>
 
-**Relay is a Claude Code skill where Claude leads and verifies, Gemini plans in parallel, and Codex builds and reviews in isolation.**
+<p align="center"><a href="README.md">简体中文</a> · <a href="#quick-start">Quick start</a> · <a href="#offline-demo">Offline demo</a> · <a href="docs/workflow.en.png">Workflow diagram</a></p>
 
-Use Relay for architecture changes, data modeling, and large features with clear module boundaries. For small edits or local styling fixes, let Claude edit directly.
+**Relay is a Claude Code skill for getting two independent plans before building one.** Claude and Gemini draft in parallel. You approve the combined plan. Codex builds it in a linked Git worktree, and Claude inspects the changes and runs the tests.
 
-## Key Guardrails
+Use Relay for architectural changes, new data models, and work with real tradeoffs. Claude can handle small edits directly.
 
-- **Isolated parallel planning.** Claude starts Gemini in the background and drafts its own plan while Gemini runs. Gemini receives only the original user prompt and factual project context, never Claude's draft or prior reasoning.
-- **Fact-checked synthesis.** Once both plans finish, Claude checks disagreements against the codebase, presents one combined proposal with tradeoffs, and waits for user approval before building.
-- **Worktree isolation.** `relay.py implement` verifies that `--cwd` is the root of a linked Git worktree, disables network access and web search, and writes its report outside the repository.
-- **Hands-on verification.** Claude inspects every diff, runs the test suite, and exercises the real entrypoint. PR-based repositories can run up to two read-only Codex review rounds before CI.
+## Quick start
 
-## How It Works
+In the repository where you want to use Relay:
 
-| Phase | What happens |
+```sh
+npx skills add KardeniaPoyu/relay --skill relay -a claude-code
+```
+
+Then open Claude Code and try:
+
+```text
+/relay Move large invoice exports to a background job. Keep the synchronous API working. Get two independent proposals and wait for my approval.
+```
+
+Relay needs **Claude Code, Python 3.9+, Git 2.31+**, and signed-in **Codex CLI** and **Antigravity CLI (agy)**. Verify the sessions with `codex login status` and `agy models`. The installer above requires Node.js 22.20+. [Manual installation](docs/install.md)
+
+## How it works
+
+| Handoff | What Relay does |
 | --- | --- |
-| **1. Plan in parallel** | Claude inspects relevant code and constraints, launches Gemini `plan` (read-only) in the background, and writes its own plan concurrently. |
-| **2. Synthesize & approve** | Claude fact-checks both plans against the repo, combines them into one proposal with open tradeoffs, and asks the user to sign off. |
-| **3. Design & build** | Claude leads UI design, defines interfaces and check commands, and dispatches scoped backend modules to Codex in a linked Git worktree. For full-page UI or core interactions, Gemini `copy` can run an optional read-only review. |
-| **4. Verify & ship** | Claude integrates the worktree diff and runs the tests. On PR-based repos, Codex can run up to two `review` rounds before CI, merge, and release. |
+| **Request → independent drafts** | Gemini receives the original request and factual context while Claude writes its own proposal. The comparison command waits for both drafts before exposing them together. |
+| **Decision → implementation** | Claude reconciles the facts and gets your approval. Relay records the approved text and its SHA-256 fingerprint, then adds that exact text to the Codex task. Session-bound dispatch checks the approval record and that the worktree belongs to the same repository. |
+| **Implementation → acceptance** | Claude checks the actual diff and runs the tests. PR workflows can add up to two Codex code review rounds. |
+
+Session data stays in a local SQLite file outside the repository. The comparison gate controls when the CLI surfaces drafts. Claude confirms your approval from the conversation, and Antigravity governs Gemini's workspace permissions. [CLI reference](skills/relay/references/commands.md)
 
 <details>
-<summary>Expand four-swimlane workflow diagram</summary>
+<summary>Expand the four-swimlane workflow</summary>
 
-![Relay three-model workflow diagram showing parallel planning by Claude and Gemini, user sign-off, isolated Codex worktree implementation, and Claude verification](docs/workflow.en.png)
+![User request, independent planning, user approval, Codex worktree implementation, and Claude verification](docs/workflow.en.png)
 
 </details>
 
-## Install
+## Offline demo
 
-### Prerequisites
-
-- **Claude Code**, **Python 3.9+**, and **Git 2.31+** (`implement` uses `--path-format=absolute` to verify linked worktrees).
-- Authenticated **Codex CLI** and **Antigravity CLI (`agy`)**. Verify both before running Relay:
+Clone the repository and run this with Python and Git. The demo uses fixture proposals and exercises the real session and approval flow without model accounts.
 
 ```sh
-codex login status
-agy models
+python examples/demo.py
 ```
-
-### Copy the Skill
-
-From the repository root, copy `skills/relay` into your personal Claude Code skills directory:
-
-**macOS / Linux / Git Bash**
-
-```sh
-mkdir -p ~/.claude/skills
-cp -R skills/relay ~/.claude/skills/
-```
-
-**Windows PowerShell**
-
-```powershell
-$skillsPath = Join-Path $HOME '.claude/skills'
-New-Item -ItemType Directory -Force -Path $skillsPath | Out-Null
-Copy-Item -LiteralPath 'skills/relay' -Destination $skillsPath -Recurse
-```
-
-To enable Relay for a single project only, copy `skills/relay` into that repository's `.claude/skills/` directory instead.
-
-## Quick Start
-
-Open Claude Code inside your target repository and invoke `/relay`:
 
 ```text
-/relay Add a background job for billing exports. Draft two independent plans first and wait for my approval before building.
+Session initialized.
+Gemini draft recorded.
+Before Claude's draft: relay: Still waiting for a draft from Claude.
+Claude draft recorded.
+Comparison written. Claude can now synthesize the two proposals.
 ```
 
-Relay returns a synthesized plan highlighting consensus, rejected options, and decisions that need your input. After you approve, Claude dispatches scoped modules to Codex and reports verified test results at the end.
+Claude's fixture proposes deduplication. Gemini's proposes using the existing job worker and expiring files. The combined plan keeps all three.
 
-See the [CLI reference](skills/relay/references/commands.md) for script flags, default models, timeout settings, and manual invocations.
+## Contribute
 
-## Repository Layout
+Report reproducible install, compatibility, or handoff problems. Tests use simulated model CLIs and real Git worktrees on Linux, Windows, and macOS. [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
-```text
-.
-├── docs/                           # Hero banners and English workflow diagram
-├── skills/relay/
-│   ├── SKILL.md                    # Core Claude Code skill instructions
-│   ├── assets/workflow.png         # Chinese four-swimlane workflow diagram
-│   ├── references/commands.md      # CLI flags and subcommand reference
-│   └── scripts/relay.py            # Cross-platform runner wrapping agy and codex
-└── tests/                          # Unit tests with fake CLIs and temporary Git worktrees
-```
-
-## Development
-
-```sh
-python -m unittest discover -s tests -v
-```
-
-The test suite uses `tests/fake_cli.py` to simulate both model CLIs and creates temporary Git worktrees to verify isolation rules. No model credentials are required.
-
-## Credits
-
-The workflow originates from Khazix ([@Khazix0918](https://x.com/Khazix0918)). Relay provides an independent cross-platform script implementation and redrawn swimlane diagrams. [Read the original article](https://x.com/i/article/2124679419419860992)
+Inspired by Khazix's Claude, GPT, and Gemini workflow. Relay adds the planning session, comparison gate, and approved-plan handoff. [Original post](https://x.com/Khazix0918/status/2124680457623425334)

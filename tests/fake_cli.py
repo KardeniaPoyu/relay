@@ -34,6 +34,8 @@ def codex(args, prompt):
     assert "sandbox_workspace_write.network_access=false" in args
     if "实现任务" in prompt:
         assert option(args, "--sandbox") == "workspace-write"
+        if "VERIFY APPROVED PLAN" in prompt:
+            assert "## 已批准方案\n\nAPPROVED PLAN MARKER" in prompt
         Path("sample.txt").write_text("implemented", encoding="utf-8")
     else:
         assert option(args, "--sandbox") == "read-only"

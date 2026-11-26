@@ -1,4 +1,4 @@
-"""Run one bounded Gemini or Codex task for Claude Code."""
+"""Run an independent planning session or a bounded model task."""
 
 import argparse
 import json
@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+from session import Session, WorkflowError, fingerprint
 
 
 INSTRUCTIONS = {
@@ -27,10 +29,7 @@ INSTRUCTIONS = {
 }
 TIMEOUTS = {"plan": 600, "copy": 600, "implement": 1200, "review": 600}
 CODEX_MODELS = {"implement": "gpt-6.2-astra", "review": "gpt-6.2-sol"}
-
-
-class WorkflowError(Exception):
-    pass
+SESSION_ACTIONS = ("init", "draft", "compare", "approve", "status")
 
 
 def cli(name):
@@ -71,16 +70,21 @@ def run(command, cwd, timeout, payload=None):
     return result.stdout.decode("utf-8")
 
 
-def check_worktree(cwd):
+def git_paths(cwd):
     result = run(
         cli("git") + ["rev-parse", "--path-format=absolute",
                       "--show-toplevel", "--git-dir", "--git-common-dir"],
         cwd,
         15,
     )
-    root, git_dir, common_dir = (Path(line).resolve() for line in result.splitlines())
+    return tuple(Path(line).resolve() for line in result.splitlines())
+
+
+def check_worktree(cwd):
+    root, git_dir, common_dir = git_paths(cwd)
     if root != cwd or git_dir == common_dir:
         raise WorkflowError("implement requires the root of a linked Git worktree.")
+    return common_dir
 
 
 def ask_gemini(args, prompt, timeout):
@@ -93,18 +97,20 @@ def ask_gemini(args, prompt, timeout):
     ]
     event = {"event": "user", "message": {"content": prompt}}
     payload = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
-    events = [json.loads(line) for line in run(command, args.cwd, timeout + 15, payload).splitlines()
-              if line.strip()]
-    results = [event["result"] for event in events if event.get("event") == "result"]
-    if len(results) != 1 or results[0].get("status") != "SUCCESS":
+    stream = run(command, args.cwd, timeout + 15, payload)
+    results = []
+    for line in stream.splitlines():
+        if line.strip():
+            event = json.loads(line)
+            if isinstance(event, dict) and event.get("event") == "result":
+                results.append(event.get("result"))
+    if len(results) != 1 or not isinstance(results[0], dict) or results[0].get("status") != "SUCCESS":
         raise WorkflowError("Antigravity did not return one successful planning result.")
     return results[0].get("response", "")
 
 
 def ask_codex(args, prompt, timeout):
     implementing = args.mode == "implement"
-    if implementing:
-        check_worktree(args.cwd)
     effort = args.effort or ("xhigh" if implementing else "high")
     with tempfile.TemporaryDirectory(prefix="relay-codex-") as temp:
         result = Path(temp) / "result.md"
@@ -124,43 +130,124 @@ def ask_codex(args, prompt, timeout):
         return result.read_text(encoding="utf-8")
 
 
+def brief_text(path):
+    if path is None:
+        raise WorkflowError("--brief is required.")
+    body = path.read_text(encoding="utf-8-sig").strip()
+    if not body:
+        raise WorkflowError("--brief is empty.")
+    return body
+
+
+def directory(path):
+    if path is None:
+        raise WorkflowError("--cwd is required.")
+    result = path.resolve(strict=True)
+    if not result.is_dir():
+        raise WorkflowError("--cwd must be a directory.")
+    return result
+
+
+def checked_output(path, cwd):
+    if path is None:
+        raise WorkflowError("--output is required.")
+    result = path.resolve()
+    if not result.parent.is_dir() or result.is_relative_to(cwd):
+        raise WorkflowError("--output must have an existing parent outside --cwd.")
+    if result.exists():
+        raise WorkflowError("--output already exists. Use a fresh path.")
+    return result
+
+
+def write_output(path, body):
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(body.strip() + "\n")
+
+
+def session_action(args, session):
+    if session is None:
+        raise WorkflowError("--session is required.")
+    if args.mode == "init":
+        cwd = directory(args.cwd)
+        root, _, git_dir = git_paths(cwd)
+        if root != cwd:
+            raise WorkflowError("Set --cwd to the planning checkout root.")
+        session.initialize(root, git_dir, brief_text(args.brief))
+        print("Session initialized.")
+    elif args.mode == "draft":
+        session.add("claude", brief_text(args.brief))
+        print("Claude draft recorded.")
+    elif args.mode == "compare":
+        output = checked_output(args.output, session.workspace()["root"])
+        write_output(output, session.comparison())
+        print("Comparison written. Claude can now synthesize the two proposals.")
+    elif args.mode == "approve":
+        sha256 = session.approve(brief_text(args.brief))
+        print(f"Approved plan recorded. SHA-256: {sha256}")
+    else:
+        print(json.dumps(session.status(), indent=2))
+
+
+def model_action(args, session):
+    timeout = args.timeout or TIMEOUTS[args.mode]
+    staged_plan = args.mode == "plan" and session is not None
+    if staged_plan:
+        if args.brief or args.output or args.cwd:
+            raise WorkflowError("With plan --session, the session supplies the workspace, brief and output.")
+        args.cwd = directory(session.workspace()["root"])
+        brief = session.request_for_gemini()
+    else:
+        args.cwd = directory(args.cwd)
+        output = checked_output(args.output, args.cwd)
+        brief = brief_text(args.brief)
+
+    instructions = INSTRUCTIONS[args.mode]
+    if args.mode == "implement":
+        git_dir = check_worktree(args.cwd)
+        if session is not None:
+            approved = session.approved_plan(git_dir)
+            print(f"Using approved plan SHA-256: {fingerprint(approved)}")
+            instructions += "\n若任务简报和已批准方案冲突，停止并在回执指出冲突。"
+            instructions += f"\n\n## 已批准方案\n\n{approved}"
+    elif session is not None and not staged_plan:
+        raise WorkflowError("--session applies to plan and implement.")
+
+    prompt = f"{instructions}\nUse the language of the task brief.\n\n## 任务材料\n\n{brief}\n"
+    if args.mode in {"plan", "copy"}:
+        if args.effort:
+            raise WorkflowError("--effort is for Codex only.")
+        answer = ask_gemini(args, prompt, timeout)
+    else:
+        answer = ask_codex(args, prompt, timeout)
+    if not isinstance(answer, str) or not answer.strip():
+        raise WorkflowError("The model returned an empty response.")
+    if staged_plan:
+        session.add("gemini", answer.strip())
+        print("Gemini draft recorded.")
+    else:
+        write_output(output, answer)
+        print("Result written.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=INSTRUCTIONS)
-    parser.add_argument("--cwd", required=True, type=Path)
-    parser.add_argument("--brief", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("mode", choices=(*SESSION_ACTIONS, *INSTRUCTIONS))
+    parser.add_argument("--session", type=Path, help="SQLite session stored outside the target repo")
+    parser.add_argument("--cwd", type=Path)
+    parser.add_argument("--brief", type=Path)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--model")
     parser.add_argument("--effort", choices=("medium", "high", "xhigh"), help="Codex only")
     parser.add_argument("--timeout", type=int, help="CLI timeout in seconds")
     args = parser.parse_args()
     if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be positive")
-    timeout = args.timeout or TIMEOUTS[args.mode]
     try:
-        args.cwd = args.cwd.resolve(strict=True)
-        if not args.cwd.is_dir():
-            raise WorkflowError("--cwd must be a directory.")
-        output = args.output.resolve()
-        if not output.parent.is_dir() or output.is_relative_to(args.cwd):
-            raise WorkflowError("--output must have an existing parent outside --cwd.")
-        if output.exists():
-            raise WorkflowError("--output already exists. Use a fresh path.")
-        brief = args.brief.read_text(encoding="utf-8-sig").strip()
-        if not brief:
-            raise WorkflowError("--brief is empty.")
-        prompt = f"{INSTRUCTIONS[args.mode]}\n\n## 任务材料\n\n{brief}\n"
-        if args.mode in {"plan", "copy"}:
-            if args.effort:
-                raise WorkflowError("--effort is for Codex only.")
-            answer = ask_gemini(args, prompt, timeout)
+        session = Session(args.session) if args.session is not None else None
+        if args.mode in SESSION_ACTIONS:
+            session_action(args, session)
         else:
-            answer = ask_codex(args, prompt, timeout)
-        if not isinstance(answer, str) or not answer.strip():
-            raise WorkflowError("The model returned an empty response.")
-        with output.open("x", encoding="utf-8") as stream:
-            stream.write(answer.strip() + "\n")
-        print("Result written.")
+            model_action(args, session)
     except (WorkflowError, OSError, ValueError, KeyError) as exc:
         print(f"relay: {exc}", file=sys.stderr)
         return 1
